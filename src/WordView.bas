@@ -528,17 +528,16 @@ Private Sub SetupLayout()
     tb.Columns(1).Width = w + 1
     tb.Columns(2).Width = 170
     With tb.Cell(1, 1)
-        .Shading.BackgroundPatternColor = RGB(69, 86, 255)   ' 本家 turtlesim の背景色
-        .Borders.Enable = True
-        .Borders.OutsideLineWidth = wdLineWidth150pt
-        .Borders.OutsideColor = RGB(20, 30, 120)
+        .Borders.Enable = True                            ' 白い紙に枠だけ
+        .Borders.OutsideLineWidth = wdLineWidth100pt
+        .Borders.OutsideColor = RGB(160, 160, 160)
         .VerticalAlignment = wdCellAlignVerticalTop
     End With
 
     Set info = tb.Cell(1, 2)
     lines = Array("x：", "y：", "θ (rad)：", "", "", "受信した cmd_vel", "linear.x：", "angular.z：", "受信数：", "最終受信：", _
                   "", "ros2 run turtlesim turtle_teleop_key", "で動きます。", "1 秒指令が来ないと止まります", "(本家 turtlesim と同じ)", _
-                  "", "マスは全角スペース 1 文字。", "亀 = 矢印の文字、軌跡 = 文字の網掛け。")
+                  "", "マスは全角スペース 1 文字。", "亀も軌跡も文字 (─│／＼) で描きます。")
     tags = Array("pose_x", "pose_y", "pose_th", "wall", "", "", "cmd_lx", "cmd_az", "cmd_n", "cmd_t", _
                  "", "", "", "", "", "", "", "")
     info.Range.Text = Join(lines, vbCr)
