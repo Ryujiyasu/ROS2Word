@@ -12,7 +12,7 @@ Option Explicit
 '    - referenced_type_descriptions は型名の順
 '
 '  フィールドの型番号 (type_description_interfaces/msg/FieldType)
-'    1 入れ子   10 float32   11 float64   21 上限つき文字列
+'    1 入れ子   10 float32   11 float64   17 文字列   21 上限つき文字列
 '    +48 固定長配列   +96 上限つきシーケンス   +144 シーケンス
 '===========================================================
 
@@ -28,6 +28,8 @@ Private Function MsgSpec(ByVal rosType As String) As String
             MsgSpec = "x:11,y:11,z:11"
         Case "turtlesim_msgs/msg/Pose", "turtlesim/msg/Pose"
             MsgSpec = "x:10,y:10,theta:10,linear_velocity:10,angular_velocity:10"
+        Case "std_msgs/msg/String"
+            MsgSpec = "data:17"                                      ' string (上限なし)
         Case "rmw_dds_common/msg/Gid"
             MsgSpec = "data:51:16"                                   ' char[16]
         Case "rmw_dds_common/msg/NodeEntitiesInfo"
@@ -171,6 +173,8 @@ Public Function TypeHashSelfTest() As String
               "RIHS01_37b07ace09a0ed2c5b774b1410dec972dfd1d292de5656ebc2b075ac646e09c8")
     r = r & Check("ParticipantEntitiesInfo", TypeHashOf("rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_"), _
               "RIHS01_91a0593bacdcc50ea9bdcf849a938b128412cc1ea821245c663bcd26f83c295e")
+    r = r & Check("String", TypeHashOf("std_msgs::msg::dds_::String_"), _
+              "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18")
     TypeHashSelfTest = r
 End Function
 

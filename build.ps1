@@ -11,6 +11,21 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 $sjis = [Text.Encoding]::GetEncoding(932)
 $utf8 = New-Object Text.UTF8Encoding($false)
 
+# The built file is published: blank Author / Last modified by, which Word fills in from the account.
+function Clear-Author([string]$path) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::Open($path, 'Update')
+    try {
+        $e = $zip.GetEntry('docProps/core.xml')
+        $r = New-Object IO.StreamReader($e.Open()); $xml = $r.ReadToEnd(); $r.Close()
+        $xml = $xml -replace '<dc:creator>[^<]*</dc:creator>', '<dc:creator></dc:creator>' `
+                    -replace '<cp:lastModifiedBy>[^<]*</cp:lastModifiedBy>', '<cp:lastModifiedBy></cp:lastModifiedBy>'
+        $e.Delete()
+        $w = New-Object IO.StreamWriter($zip.CreateEntry('docProps/core.xml').Open(), $utf8); $w.Write($xml); $w.Close()
+    } finally { $zip.Dispose() }
+}
+
 # VBE imports .bas as ANSI (cp932 on Japanese Windows): convert, and refuse lossy chars.
 $modules = @()
 foreach ($f in $files) {
@@ -42,6 +57,7 @@ try {
     $doc.SaveAs2([string]$staged, 13)  # wdFormatXMLDocumentMacroEnabled
     $doc.Close(0)
     $doc = $null
+    Clear-Author $staged
     Copy-Item $staged $Out -Force
     Write-Host "built: $Out"
 }

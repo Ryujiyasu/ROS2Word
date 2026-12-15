@@ -8,11 +8,16 @@ Option Explicit
 '          SEDP は信頼性ありなので HEARTBEAT / ACKNACK / 再送も自前で回す
 '  - 相手の SEDP を受け取り、相手の発行・購読の一覧を作る
 '  - 購読 (Lv3): マッチした書き手からの Twist を解析して亀を動かす
+'                std_msgs/msg/String を購読したら、文字列を受信箱に溜める (NextText で取り出す)
+'                購読は最大 MAX_SUBS 個。2 つ目以降は StartNode の moreSubs で渡す
+'                ほかの型は、生のサンプル (書き手の GUID と SN つき) を NextSample で取り出す (サービスの要求など)
+'  - 追加の書き手: StartNode の morePubs で渡す。RELIABLE で履歴と再送つき、TRANSIENT_LOCAL も可
+'                PublishRaw で送る。サービスの応答には related sample identity (要求の書き手 GUID と SN) を付ける
 '  - 発行 (Lv4): 亀の姿勢を Pose として、マッチした読み手へ RELIABLE で送る
 '                送信履歴を持ち、ACKNACK には再送、履歴から消えた番号には GAP で答える
 '
-'  GUID プレフィックスの先頭5バイトは "EXCEL" (45 58 43 45 4c)。Word 版は "WORD_"
-'  このモジュールは Excel 版と Word 版で同じファイルを使う (Excel のオブジェクトには触らない)
+'  GUID プレフィックスの先頭5バイトは "EXCEL" (45 58 43 45 4c)。Word 版は "WORD_"、PowerPoint 版は "PPT__"
+'  このモジュールは Excel 版・Word 版・PowerPoint 版で同じファイルを使う (アプリのオブジェクトには触らない)
 '===========================================================
 
 Private Declare PtrSafe Sub GetSystemTimeAsFileTime Lib "kernel32" (ByRef ft As Currency)
@@ -24,6 +29,15 @@ Private Const EID_MY_WRITER As String = "00000103"   ' ユーザー定義・キ�
 Private Const EID_UNKNOWN As String = "00000000"
 Private Const BUILTIN_SET As Long = &H3F             ' SPDP/SEDP(pub,sub) の告知役と検出役
 Private Const HIST_DEPTH As Long = 32                ' 発行の送信履歴 (再送できる数)
+Private Const MAX_SUBS As Long = 8                   ' 購読できるトピックの数
+Private Const MAX_XW As Long = 8                     ' 追加の書き手の数
+Private Const XHIST As Long = 16                     ' 追加の書き手の送信履歴
+Private Const W_X0 As Long = 10                      ' 追加の書き手 k の読み手は mRdW = W_X0 + k
+Private Const PID_RELATED_SAMPLE_IDENTITY As Long = &H83          ' DDS-RPC の標準
+Private Const PID_RELATED_SAMPLE_IDENTITY_FAST As Long = &H800F   ' Fast DDS の独自 (古い版はこちらを読む)
+Private Const TEXT_Q_MAX As Long = 200               ' 文字列の受信箱に溜めておく数
+Public Const TWIST_TYPE As String = "geometry_msgs::msg::dds_::Twist_"
+Public Const STRING_TYPE As String = "std_msgs::msg::dds_::String_"
 
 ' Lv5: ROS 2 のグラフ情報。ros2 node list はこのトピックで「どの参加者にどのノードがいるか」を知る
 Private Const EID_DISC_WRITER As String = "00000203"
@@ -48,8 +62,9 @@ Private mMetaSock As LongPtr
 Private mUserSock As LongPtr
 Private mIfaces() As String
 Private mIfaceN As Long
-Private mTopic As String             ' 購読するトピック
-Private mType As String
+Private mSubTopic(0 To MAX_SUBS - 1) As String   ' 購読するトピック (0 番が StartNode の topic)
+Private mSubType(0 To MAX_SUBS - 1) As String
+Private mSubN As Long
 Private mPubTopic As String          ' 発行するトピック
 Private mPubType As String
 Private mName As String
@@ -57,9 +72,9 @@ Private mHbCount As Long
 Private mAckCount As Long
 
 ' 自分の SEDP 告知。DATA サブメッセージの Byte()
-'   購読: SN=1 (cmd_vel の読み手)
+'   購読: SN=1～mSubN (読み手 k の告知が SN=k+1)
 '   発行: SN=1 (pose の書き手), SN=2 (ros_discovery_info の書き手)
-Private mSubAnn() As Byte
+Private mSubAnn(0 To MAX_SUBS - 1) As Variant   ' 読み手ごとの告知 (Byte())
 Private mPubAnn() As Byte
 Private mDiscAnn() As Byte
 Private mDiscData() As Byte          ' ros_discovery_info の唯一のサンプル (SN=1)。TRANSIENT_LOCAL なので後から来た読み手にも渡す
@@ -74,7 +89,26 @@ Private mPeerN As Long
 
 ' 自分の購読とマッチした相手の DataWriter (エンドポイントGUID → 1)
 Private mWriters As Collection
-Private mUserData As Long
+Private mUserData As Long            ' 受け取った Twist の数
+Private mTextN As Long               ' 受け取った String の数
+Private mTextQ As Collection         ' 文字列の受信箱: Array(トピック, 文字列, 時刻)
+Private mDupN As Long                ' 同じデータが 2 度届いて捨てた数
+Private mRawQ As Collection          ' 生のサンプルの受信箱: Array(トピック, Byte(), 書き手の GUID, SN, 時刻)
+
+' 追加の書き手 (1 から mXwN)。エンティティ ID のキーは k+2 (1 = pose、2 = ros_discovery_info)
+Private mXwN As Long
+Private mXwTopic(1 To MAX_XW) As String
+Private mXwType(1 To MAX_XW) As String
+Private mXwDur(1 To MAX_XW) As Long          ' 0 = VOLATILE, 1 = TRANSIENT_LOCAL
+Private mXwSN(1 To MAX_XW) As Double
+Private mXwAnn(1 To MAX_XW) As Variant       ' SEDP の告知 (Byte())
+Private mXwHist(1 To MAX_XW, 0 To XHIST - 1) As Variant
+Private mXwHistSN(1 To MAX_XW, 0 To XHIST - 1) As Double
+' 書き手ごとの「最後に受け取った SN」。相手は同じデータを複数の宛先 (インターフェース) へ送ってくるので、
+' 2 度目以降は捨てる (BEST_EFFORT で読むので、追い越された古い番号も捨ててよい)
+Private mSeenIdx As Collection       ' 書き手の GUID → 番号
+Private mSeenSN() As Double
+Private mSeenN As Long
 
 ' 自分の発行とマッチした相手の DataReader
 Private mRdIdx As Collection
@@ -161,18 +195,102 @@ Public Sub SetDropRate(ByVal pct As Double)
 End Sub
 
 ' 自分の購読・発行 (エンドポイント一覧に載せる用)
-Public Function OwnSub() As SedpInfo
+Public Function OwnSub(Optional ByVal k As Long = 0) As SedpInfo
     Dim e As SedpInfo
     e.IsPub = False
-    e.EndpointGuid = mPrefix & "." & DotHex(EID_MY_READER)
+    e.EndpointGuid = mPrefix & "." & DotHex(ReaderEid(k))
     e.ParticipantPrefix = mPrefix
-    e.Topic = mTopic
-    e.TypeName = mType
+    e.Topic = mSubTopic(k)
+    e.TypeName = mSubType(k)
     e.Reliability = "BEST_EFFORT"
     e.Durability = "VOLATILE"
-    e.TypeHash = TypeHash.TypeHashOf(mType)
+    e.TypeHash = TypeHash.TypeHashOf(mSubType(k))
     OwnSub = e
 End Function
+
+Public Function SubCount() As Long
+    SubCount = mSubN
+End Function
+
+Public Function DuplicateCount() As Long
+    DuplicateCount = mDupN
+End Function
+
+Public Function TextCount() As Long
+    TextCount = mTextN
+End Function
+
+' 文字列の受信箱から古い順に 1 つ取り出す。空なら False
+Public Function NextText(ByRef topic As String, ByRef text As String, ByRef t As Double) As Boolean
+    Dim it As Variant
+    If mTextQ Is Nothing Then Exit Function
+    If mTextQ.Count = 0 Then Exit Function
+    it = mTextQ(1)
+    mTextQ.Remove 1
+    topic = it(0): text = it(1): t = it(2)
+    NextText = True
+End Function
+
+' 生のサンプルの受信箱から 1 つ取り出す。body は CDR の本体 (先頭 4 バイトがエンカプセレーション)
+'   wguid / sn: 送ってきた書き手の GUID (16 進) と番号。サービスの応答を返すときに PublishRaw へ渡す
+Public Function NextSample(ByRef topic As String, ByRef body() As Byte, ByRef wguid As String, _
+                           ByRef sn As Double, ByRef t As Double) As Boolean
+    Dim it As Variant
+    If mRawQ Is Nothing Then Exit Function
+    If mRawQ.Count = 0 Then Exit Function
+    it = mRawQ(1)
+    mRawQ.Remove 1
+    topic = it(0): body = it(1): wguid = it(2): sn = it(3): t = it(4)
+    NextSample = True
+End Function
+
+' 追加の書き手 k (1 から) の自分のエンドポイント (一覧に載せる用)
+Public Function OwnX(ByVal k As Long) As SedpInfo
+    Dim e As SedpInfo
+    e.IsPub = True
+    e.EndpointGuid = mPrefix & "." & DotHex(XwEid(k))
+    e.ParticipantPrefix = mPrefix
+    e.Topic = mXwTopic(k)
+    e.TypeName = mXwType(k)
+    e.Reliability = "RELIABLE"
+    If mXwDur(k) = 1 Then e.Durability = "TRANSIENT_LOCAL" Else e.Durability = "VOLATILE"
+    e.TypeHash = TypeHash.TypeHashOf(mXwType(k))
+    OwnX = e
+End Function
+
+Public Function XWriterCount() As Long
+    XWriterCount = mXwN
+End Function
+
+' 追加の書き手 k で 1 つ送る。body は CDR の本体 (先頭 4 バイトのエンカプセレーションから)
+'   relGuid / relSN を渡すと、inline QoS に related sample identity を付ける (サービスの応答)
+'   読み手がいなくても履歴には積む (TRANSIENT_LOCAL なら、後から来た読み手にも渡す)
+Public Sub PublishRaw(ByVal k As Long, body() As Byte, Optional ByVal relGuid As String = "", _
+                      Optional ByVal relSN As Double = 0)
+    Dim w As ByteBuf, sm As Long, slot As Long, fl As Long, a As Long
+    If Not mOn Or k < 1 Or k > mXwN Then Exit Sub
+    mXwSN(k) = mXwSN(k) + 1
+    fl = &H1 Or &H4                                  ' E + データ
+    If Len(relGuid) > 0 Then fl = fl Or &H2          ' + inline QoS
+    BufInit w, 128 + UBound(body) + 1
+    sm = SubBegin(w, SM_DATA, fl)
+    PutU16LE w, 0
+    PutU16LE w, 16
+    PutHex w, EID_UNKNOWN
+    PutHex w, XwEid(k)
+    PutSN w, mXwSN(k)
+    If Len(relGuid) > 0 Then
+        a = PBegin(w, PID_RELATED_SAMPLE_IDENTITY): PutHex w, relGuid: PutSN w, relSN: PEnd w, a
+        a = PBegin(w, PID_RELATED_SAMPLE_IDENTITY_FAST): PutHex w, relGuid: PutSN w, relSN: PEnd w, a
+        PutSentinel w
+    End If
+    PutRaw w, body, 0, UBound(body) + 1
+    SubEnd w, sm
+    slot = mXwSN(k) Mod XHIST
+    mXwHist(k, slot) = TrimBuf(w)
+    mXwHistSN(k, slot) = mXwSN(k)
+    SendXToReaders k, mXwHist(k, slot)
+End Sub
 
 Public Function OwnPub() As SedpInfo
     Dim e As SedpInfo
@@ -203,14 +321,43 @@ End Function
 Public Sub StartNode(ByVal domain As Long, ByVal ifaceList As String, _
                      ByVal topic As String, ByVal typeName As String, _
                      ByVal pubTopic As String, ByVal pubType As String, ByVal nodeName As String, _
-                     Optional ByVal brand As String = "EXCEL")
-    Dim p As Long, k As Long, lst As String, parts() As String
+                     Optional ByVal brand As String = "EXCEL", Optional ByVal moreSubs As String = "", _
+                     Optional ByVal morePubs As String = "")
+    ' morePubs: 追加の書き手 "トピック|型|耐久性;…" (耐久性 0 = VOLATILE, 1 = TRANSIENT_LOCAL)
+    ' moreSubs: 2 つ目以降の購読 "トピック|型;トピック|型" (例 "rt/comment|std_msgs::msg::dds_::String_")
+    Dim p As Long, k As Long, lst As String, parts() As String, tt() As String
 
     StopNode False
     mBrand = UCase$(brand)
     mDomain = domain
-    mTopic = topic
-    mType = typeName
+    mSubN = 1
+    mSubTopic(0) = topic
+    mSubType(0) = typeName
+    If Len(moreSubs) > 0 Then
+        parts = Split(moreSubs, ";")
+        For k = 0 To UBound(parts)
+            tt = Split(parts(k), "|")
+            If UBound(tt) = 1 And mSubN < MAX_SUBS Then
+                mSubTopic(mSubN) = Trim$(tt(0))
+                mSubType(mSubN) = Trim$(tt(1))
+                mSubN = mSubN + 1
+            End If
+        Next
+    End If
+    mXwN = 0
+    If Len(morePubs) > 0 Then
+        parts = Split(morePubs, ";")
+        For k = 0 To UBound(parts)
+            tt = Split(parts(k), "|")
+            If UBound(tt) >= 1 And mXwN < MAX_XW Then
+                mXwN = mXwN + 1
+                mXwTopic(mXwN) = Trim$(tt(0))
+                mXwType(mXwN) = Trim$(tt(1))
+                mXwDur(mXwN) = 0
+                If UBound(tt) >= 2 Then mXwDur(mXwN) = Val(tt(2))
+            End If
+        Next
+    End If
     mPubTopic = pubTopic
     mPubType = pubType
     mName = nodeName
@@ -254,6 +401,12 @@ Public Sub StartNode(ByVal domain As Long, ByVal ifaceList As String, _
     Set mWriters = New Collection
     Set mRdIdx = New Collection
     mUserData = 0
+    mTextN = 0
+    mDupN = 0
+    Set mTextQ = New Collection
+    Set mSeenIdx = New Collection
+    mSeenN = 0
+    Set mRawQ = New Collection
     mPeerN = 0
     mRdN = 0
     mTrkN = 0
@@ -266,8 +419,18 @@ Public Sub StartNode(ByVal domain As Long, ByVal ifaceList As String, _
         mHist(k) = Empty
         mHistSN(k) = 0
     Next
-    mSubAnn = BuildEndpointAnn(0)
+    For k = 0 To mSubN - 1
+        mSubAnn(k) = BuildEndpointAnn(0, k)
+    Next
     mPubAnn = BuildEndpointAnn(W_POSE)
+    For k = 1 To mXwN
+        mXwSN(k) = 0
+        For p = 0 To XHIST - 1
+            mXwHist(k, p) = Empty
+            mXwHistSN(k, p) = 0
+        Next
+        mXwAnn(k) = BuildEndpointAnn(W_X0 + k)
+    Next
     mDiscAnn = BuildEndpointAnn(W_DISC)
     mDiscData = BuildDiscData()
     mOn = True
@@ -372,7 +535,7 @@ End Sub
 
 ' 1秒ごと: マッチした読み手へ「1～N 番まで持っている」と知らせる
 Public Sub WriterHeartbeats()
-    Dim i As Long, w As ByteBuf
+    Dim i As Long, w As ByteBuf, k As Long
     If Not mOn Then Exit Sub
     For i = 1 To mRdN
         If mRdAlive(i) Then
@@ -381,6 +544,9 @@ Public Sub WriterHeartbeats()
             PutInfoDst w, mRdPrefix(i)
             If mRdW(i) = W_DISC Then
                 PutHeartbeat w, mRdEid(i), EID_DISC_WRITER, 1, 1
+            ElseIf mRdW(i) > W_X0 Then
+                k = mRdW(i) - W_X0
+                PutHeartbeat w, mRdEid(i), XwEid(k), XFirst(k), mXwSN(k)
             Else
                 PutHeartbeat w, mRdEid(i), EID_MY_WRITER, FirstAvail(), mPubSN
             End If
@@ -527,7 +693,7 @@ Private Sub OnSpdp(sp As SpdpInfo)
 End Sub
 
 Private Sub OnSedpData(msg As RtpsMessage, ev As RtpsEvent, ByVal t As Double)
-    Dim k As Long, ep As SedpInfo
+    Dim k As Long, j As Long, ep As SedpInfo
     k = Tracker(msg.Prefix, ev.WriterId)
     If ev.SN = mTrkNext(k) Then mTrkNext(k) = ev.SN + 1
     ep = RtpsParse.SedpAt(ev.SedpIndex)
@@ -538,8 +704,13 @@ Private Sub OnSedpData(msg As RtpsMessage, ev As RtpsEvent, ByVal t As Double)
         On Error Resume Next
         mWriters.Remove ep.EndpointGuid
         On Error GoTo 0
-        If Not ep.Disposed And ep.Topic = mTopic And ep.TypeName = mType Then
-            mWriters.Add 1, ep.EndpointGuid
+        If Not ep.Disposed Then
+            For j = 0 To mSubN - 1
+                If ep.Topic = mSubTopic(j) And ep.TypeName = mSubType(j) Then
+                    mWriters.Add j + 1, ep.EndpointGuid  ' どの読み手とマッチしたか (1 から)
+                    Exit For
+                End If
+            Next
         End If
     Else
         ' 同じトピック・同じ型の購読者 = 自分の発行とマッチする読み手
@@ -554,6 +725,10 @@ Private Sub MatchReader(ep As SedpInfo)
         which = W_POSE
     ElseIf ep.Topic = DISC_TOPIC And ep.TypeName = DISC_TYPE Then
         which = W_DISC
+    Else
+        For i = 1 To mXwN
+            If ep.Topic = mXwTopic(i) And ep.TypeName = mXwType(i) Then which = W_X0 + i: Exit For
+        Next
     End If
     If ep.Disposed Or which = 0 Then
         If r > 0 Then mRdAlive(r) = False
@@ -584,19 +759,60 @@ Private Sub MatchReader(ep As SedpInfo)
     mRdAlive(r) = True
     ' TRANSIENT_LOCAL: 新しい読み手には、手持ちのサンプルを待たせずに渡す
     If which = W_DISC And Not wasAlive Then SendDiscTo r
+    If which > W_X0 And Not wasAlive Then
+        If mXwDur(which - W_X0) = 1 Then SendXHistTo r, which - W_X0
+    End If
 End Sub
 
 ' 購読したトピックのデータ。マッチ済みの書き手か、自分の読み手宛てのものだけ受け取る
 Private Sub OnUserData(msg As RtpsMessage, ev As RtpsEvent, b() As Byte, ByVal t As Double)
-    Dim wguid As String, ok As Boolean, v(0 To 5) As Double
+    Dim wguid As String, k As Long, v(0 To 5) As Double, s As String
     wguid = msg.Prefix & "." & DotHex(ev.WriterId)
-    ok = (ev.ReaderId = EID_MY_READER)
-    If Not ok Then ok = IsMatchedWriter(wguid)
-    If Not ok Then Exit Sub
-    If Not DecodeTwist(b, ev.PayloadAt, ev.PayloadLen, v) Then Exit Sub
-    mUserData = mUserData + 1
-    Turtle.OnTwist v(0), v(1), v(2), v(3), v(4), v(5), t
+    For k = mSubN - 1 To 0 Step -1                   ' 宛先が自分の読み手のどれか
+        If ev.ReaderId = ReaderEid(k) Then Exit For
+    Next
+    If k < 0 Then k = MatchedSub(wguid)              ' 宛先なしなら、マッチした書き手から
+    If k < 0 Then Exit Sub
+    If Not FreshSN(wguid, ev.SN) Then mDupN = mDupN + 1: Exit Sub
+    Select Case mSubType(k)
+        Case TWIST_TYPE
+            If Not DecodeTwist(b, ev.PayloadAt, ev.PayloadLen, v) Then Exit Sub
+            mUserData = mUserData + 1
+            Turtle.OnTwist v(0), v(1), v(2), v(3), v(4), v(5), t
+        Case STRING_TYPE
+            If Not DecodeString(b, ev.PayloadAt, ev.PayloadLen, s) Then Exit Sub
+            mTextN = mTextN + 1
+            If mTextQ.Count >= TEXT_Q_MAX Then mTextQ.Remove 1   ' 溜まりすぎたら古いものを捨てる
+            mTextQ.Add Array(mSubTopic(k), s, t)
+        Case Else
+            ' 知らない型: 本体をそのまま渡す (サービスの要求なら、応答に要求の書き手 GUID と SN が要る)
+            Dim raw() As Byte
+            If ev.PayloadLen <= 0 Then Exit Sub
+            ReDim raw(0 To ev.PayloadLen - 1)
+            CopyBytes b, ev.PayloadAt, raw, ev.PayloadLen
+            If mRawQ.Count >= TEXT_Q_MAX Then mRawQ.Remove 1
+            mRawQ.Add Array(mSubTopic(k), raw, msg.Prefix & ev.WriterId, ev.SN, t)
+    End Select
 End Sub
+
+' std_msgs/msg/String = string data
+'   CDR の文字列は「長さ (末尾の NUL を含む、uint32)」+ UTF-8 のバイト列 + NUL
+'   XCDR2 の appendable (D_CDR2) なら、先頭に 4 バイトの DHEADER が付く
+Private Function DecodeString(b() As Byte, ByVal p As Long, ByVal n As Long, ByRef s As String) As Boolean
+    Dim kind As Long, le As Boolean, pos As Long, ln As Double
+    If n < 4 + 4 Then Exit Function
+    kind = CLng(b(p)) * 256 + b(p + 1)
+    If kind > 9 Or kind = 2 Or kind = 3 Or kind = 4 Or kind = 5 Then Exit Function
+    le = ((kind And 1) = 1)
+    pos = p + 4
+    If kind = 8 Or kind = 9 Then pos = pos + 4       ' DHEADER
+    If pos + 4 > p + n Then Exit Function
+    ln = U32(b, pos, le)
+    pos = pos + 4
+    If ln < 1 Or pos + ln > p + n Then Exit Function
+    s = Utf8ToStr(b, pos, CLng(ln) - 1)              ' 末尾の NUL は除く
+    DecodeString = True
+End Function
 
 ' geometry_msgs/msg/Twist = Vector3 linear + Vector3 angular (どちらも float64 x 3)
 '   本体の先頭4バイトはエンカプセレーション
@@ -667,6 +883,10 @@ Private Sub OnAckNack(ByVal src As String, ev As RtpsEvent)
             Next
             i = PeerIndex(src)
             If want And i > 0 Then SendSedp i, ev.WriterId
+        Case Else
+            For i = 1 To mXwN
+                If ev.WriterId = XwEid(i) Then OnXAckNack src, ev, i: Exit Sub
+            Next
     End Select
 End Sub
 
@@ -793,16 +1013,19 @@ Private Sub BuildSpdp(w As ByteBuf, ByVal dispose As Boolean)
 End Sub
 
 ' SEDP: 自分のエンドポイントの告知 (DATA サブメッセージ)
-'   0      読み手: mTopic を mType で BEST_EFFORT / VOLATILE          (購読の SEDP の SN=1)
+'   0      読み手 sk: mSubTopic(sk) を mSubType(sk) で BEST_EFFORT / VOLATILE (購読の SEDP の SN=sk+1)
 '   W_POSE 書き手: mPubTopic を mPubType で RELIABLE / VOLATILE      (発行の SEDP の SN=1)
 '   W_DISC 書き手: ros_discovery_info を RELIABLE / TRANSIENT_LOCAL   (発行の SEDP の SN=2)
-Private Function BuildEndpointAnn(ByVal kind As Long) As Byte()
+Private Function BuildEndpointAnn(ByVal kind As Long, Optional ByVal sk As Long = 0) As Byte()
     Dim w As ByteBuf, sm As Long, a As Long, guid As String, tp As String, ty As String
     Dim sn As Long, rel As Long, dur As Long, th As String, u() As Byte, n As Long
     Select Case kind
-        Case 0: guid = mPrefix & EID_MY_READER: tp = mTopic: ty = mType: sn = 1: rel = 1
+        Case 0: guid = mPrefix & ReaderEid(sk): tp = mSubTopic(sk): ty = mSubType(sk): sn = sk + 1: rel = 1
         Case W_POSE: guid = mPrefix & EID_MY_WRITER: tp = mPubTopic: ty = mPubType: sn = 1: rel = 2
         Case W_DISC: guid = mPrefix & EID_DISC_WRITER: tp = DISC_TOPIC: ty = DISC_TYPE: sn = 2: rel = 2: dur = 1
+        Case Else                                    ' 追加の書き手 k: 発行の SEDP の SN = 2 + k
+            guid = mPrefix & XwEid(kind - W_X0): tp = mXwTopic(kind - W_X0): ty = mXwType(kind - W_X0)
+            sn = 2 + kind - W_X0: rel = 2: dur = mXwDur(kind - W_X0)
     End Select
     BufInit w
     sm = SubBegin(w, SM_DATA, &H1 Or &H2 Or &H4)           ' E + インラインQoS + データ
@@ -849,7 +1072,7 @@ End Function
 '     Gid[] reader_gid_seq, Gid[] writer_gid_seq
 '   GUID が 16 バイトで文字列は 4 バイト境界に揃えるので、どの位置も 4 の倍数のまま進む
 Private Function BuildDiscData() As Byte()
-    Dim w As ByteBuf, sm As Long, body As Long
+    Dim w As ByteBuf, sm As Long, body As Long, k As Long
     BufInit w, 256
     sm = SubBegin(w, SM_DATA, &H1 Or &H4)
     PutU16LE w, 0
@@ -863,10 +1086,15 @@ Private Function BuildDiscData() As Byte()
     PutU32LE w, 1                                    ' ノードは1つ
     PutCdrString w, "/": Pad4 w, body
     PutCdrString w, mName: Pad4 w, body
-    PutU32LE w, 1                                    ' 読み手: cmd_vel
-    PutHex w, mPrefix & EID_MY_READER
-    PutU32LE w, 1                                    ' 書き手: pose
+    PutU32LE w, mSubN                                ' 読み手: 購読しているトピックの数だけ
+    For k = 0 To mSubN - 1
+        PutHex w, mPrefix & ReaderEid(k)
+    Next
+    PutU32LE w, 1 + mXwN                             ' 書き手: pose と追加の書き手
     PutHex w, mPrefix & EID_MY_WRITER
+    For k = 1 To mXwN
+        PutHex w, mPrefix & XwEid(k)
+    Next
     SubEnd w, sm
     BuildDiscData = TrimBuf(w)
 End Function
@@ -887,20 +1115,40 @@ Private Sub PutHeartbeat(w As ByteBuf, ByVal readerEid As String, ByVal writerEi
 End Sub
 
 ' 相手 i へ、SEDP の告知 (書き手 writerEid の SN=1) と HEARTBEAT を送る
+'   告知は 1 件ずつ別のパケットで送る (まとめて 1.5 KB を超えると、届かない経路がある)
 Private Sub SendSedp(ByVal i As Long, ByVal writerEid As String)
-    Dim w As ByteBuf
+    Dim w As ByteBuf, k As Long, a() As Byte
+    If writerEid = EID_PUB_W Then
+        SendAnnTo i, mPubAnn
+        SendAnnTo i, mDiscAnn
+        For k = 1 To mXwN
+            a = mXwAnn(k)
+            SendAnnTo i, a
+        Next
+    Else
+        For k = 0 To mSubN - 1
+            a = mSubAnn(k)
+            SendAnnTo i, a
+        Next
+    End If
     BufInit w
     PutHeader w
     PutInfoDst w, mPeerPrefix(i)
-    PutInfoTs w
     If writerEid = EID_PUB_W Then
-        PutRaw w, mPubAnn, 0, UBound(mPubAnn) + 1
-        PutRaw w, mDiscAnn, 0, UBound(mDiscAnn) + 1
-        PutHeartbeat w, EID_PUB_R, EID_PUB_W, 1, 2
+        PutHeartbeat w, EID_PUB_R, EID_PUB_W, 1, 2 + mXwN
     Else
-        PutRaw w, mSubAnn, 0, UBound(mSubAnn) + 1
-        PutHeartbeat w, EID_SUB_R, EID_SUB_W, 1, 1
+        PutHeartbeat w, EID_SUB_R, EID_SUB_W, 1, mSubN
     End If
+    SendToPeer i, w
+End Sub
+
+Private Sub SendAnnTo(ByVal i As Long, ann() As Byte)
+    Dim w As ByteBuf
+    BufInit w, 64 + UBound(ann)
+    PutHeader w
+    PutInfoDst w, mPeerPrefix(i)
+    PutInfoTs w
+    PutRaw w, ann, 0, UBound(ann) + 1
     SendToPeer i, w
 End Sub
 
@@ -909,8 +1157,8 @@ Private Sub SendSedpHeartbeats(ByVal i As Long)
     BufInit w
     PutHeader w
     PutInfoDst w, mPeerPrefix(i)
-    PutHeartbeat w, EID_SUB_R, EID_SUB_W, 1, 1
-    PutHeartbeat w, EID_PUB_R, EID_PUB_W, 1, 2
+    PutHeartbeat w, EID_SUB_R, EID_SUB_W, 1, mSubN
+    PutHeartbeat w, EID_PUB_R, EID_PUB_W, 1, 2 + mXwN
     SendToPeer i, w
 End Sub
 
@@ -1035,12 +1283,147 @@ None:
     ReaderIndex = 0
 End Function
 
-Private Function IsMatchedWriter(ByVal guid As String) As Boolean
-    On Error GoTo No
-    IsMatchedWriter = (mWriters(guid) = 1)
-    Exit Function
-No:
-    IsMatchedWriter = False
+' マッチした書き手が、自分のどの読み手 (0 から) の相手か。知らない書き手なら -1
+Private Function MatchedSub(ByVal guid As String) As Long
+    MatchedSub = -1
+    On Error Resume Next
+    MatchedSub = mWriters(guid) - 1
+End Function
+
+' この書き手から、まだ受け取っていない新しい SN か (新しければ覚える)
+Private Function FreshSN(ByVal wguid As String, ByVal sn As Double) As Boolean
+    Dim i As Long
+    On Error Resume Next
+    i = mSeenIdx(wguid)
+    On Error GoTo 0
+    If i = 0 Then
+        mSeenN = mSeenN + 1
+        ReDim Preserve mSeenSN(1 To mSeenN)
+        mSeenIdx.Add mSeenN, wguid
+        i = mSeenN
+    ElseIf sn <= mSeenSN(i) Then
+        Exit Function
+    End If
+    mSeenSN(i) = sn
+    FreshSN = True
+End Function
+
+' 追加の書き手 k (1 から) のエンティティ ID: キー k+2、種類 03 (キーなしの DataWriter)
+Private Function XwEid(ByVal k As Long) As String
+    XwEid = "0000" & Right$("0" & Hex$(k + 2), 2) & Right$(EID_MY_WRITER, 2)
+End Function
+
+' 追加の書き手 k の履歴にある最初の番号
+Private Function XFirst(ByVal k As Long) As Double
+    XFirst = mXwSN(k) - XHIST + 1
+    If XFirst < 1 Then XFirst = 1
+End Function
+
+' 追加の書き手 k のサンプルを、マッチしている読み手の参加者ごとに 1 回ずつ送る
+Private Sub SendXToReaders(ByVal k As Long, ByVal sub_ As Variant)
+    Dim i As Long, w As ByteBuf, done As New Collection, d() As Byte, seen As Boolean
+    d = sub_
+    For i = 1 To mRdN
+        If mRdAlive(i) And mRdW(i) = W_X0 + k Then
+            seen = False
+            On Error Resume Next
+            seen = (done(mRdPrefix(i)) = 1)
+            On Error GoTo 0
+            If Not seen Then
+                done.Add 1, mRdPrefix(i)
+                BufInit w, 256 + UBound(d)
+                PutHeader w
+                PutInfoDst w, mRdPrefix(i)
+                PutInfoTs w
+                PutRaw w, d, 0, UBound(d) + 1
+                PutHeartbeat w, mRdEid(i), XwEid(k), XFirst(k), mXwSN(k)
+                SendToLocs mRdLocs(i), w
+            End If
+        End If
+    Next
+End Sub
+
+' TRANSIENT_LOCAL: 新しい読み手 r に、履歴を全部渡す
+Private Sub SendXHistTo(ByVal r As Long, ByVal k As Long)
+    Dim w As ByteBuf, sn As Double, slot As Long, d() As Byte
+    For sn = XFirst(k) To mXwSN(k)
+        slot = sn Mod XHIST
+        If mXwHistSN(k, slot) = sn Then
+            d = mXwHist(k, slot)
+            SendXSampleTo r, d
+        End If
+    Next
+    BufInit w, 128
+    PutHeader w
+    PutInfoDst w, mRdPrefix(r)
+    PutHeartbeat w, mRdEid(r), XwEid(k), XFirst(k), mXwSN(k)
+    SendToLocs mRdLocs(r), w
+End Sub
+
+' 履歴のサンプル 1 件を、読み手 r だけに送る (1 件 1 パケット)
+Private Sub SendXSampleTo(ByVal r As Long, d() As Byte)
+    Dim w As ByteBuf
+    BufInit w, 64 + UBound(d)
+    PutHeader w
+    PutInfoDst w, mRdPrefix(r)
+    PutInfoTs w
+    PutRaw w, d, 0, UBound(d) + 1
+    SendToLocs mRdLocs(r), w
+End Sub
+
+' 追加の書き手 k への ACKNACK: 履歴にあれば再送、もう無ければ GAP
+Private Sub OnXAckNack(ByVal src As String, ev As RtpsEvent, ByVal k As Long)
+    Dim r As Long, w As ByteBuf, b As Long, sn As Double, slot As Long, d() As Byte
+    Dim first As Double, any_ As Boolean, sm As Long
+    r = ReaderIndex(src & "." & DotHex(ev.ReaderId))
+    If r = 0 Then Exit Sub
+    If mRdW(r) <> W_X0 + k Then Exit Sub
+    If ev.NumBits = 0 Then Exit Sub
+    first = XFirst(k)
+    BufInit w, 1024
+    PutHeader w
+    PutInfoDst w, mRdPrefix(r)
+    PutInfoTs w
+    If ev.First < first Then
+        sm = SubBegin(w, SM_GAP, &H1)
+        PutHex w, mRdEid(r)
+        PutHex w, XwEid(k)
+        PutSN w, ev.First
+        PutSN w, first
+        PutU32LE w, 0
+        SubEnd w, sm
+        any_ = True
+    End If
+    For b = 0 To ev.NumBits - 1
+        If RtpsParse.SnBit(ev, b) Then
+            sn = ev.First + b
+            If sn >= first And sn <= mXwSN(k) Then
+                slot = sn Mod XHIST
+                If mXwHistSN(k, slot) = sn Then
+                    d = mXwHist(k, slot)
+                    SendXSampleTo r, d
+                    mResent = mResent + 1
+                    any_ = True
+                End If
+            End If
+        End If
+    Next
+    If any_ Then
+        PutHeartbeat w, mRdEid(r), XwEid(k), first, mXwSN(k)
+        SendToLocs mRdLocs(r), w
+    End If
+End Sub
+
+Private Sub CopyBytes(src() As Byte, ByVal at As Long, dst() As Byte, ByVal n As Long)
+    Dim i As Long
+    For i = 0 To n - 1
+        dst(i) = src(at + i)
+    Next
+End Sub
+
+' 読み手 k (0 から) のエンティティ ID: キー k+1、種類 04 (キーなしの DataReader)。0 番は EID_MY_READER と同じ
+Private Function ReaderEid(ByVal k As Long) As String
+    ReaderEid = "0000" & Right$("0" & Hex$(k + 1), 2) & Right$(EID_MY_READER, 2)
 End Function
 
 Private Function Tracker(ByVal pfx As String, ByVal writerEid As String) As Long
